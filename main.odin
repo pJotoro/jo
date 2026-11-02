@@ -4,6 +4,37 @@ package jo
 // - Time is measured in seconds.
 // - Size and distance is measured in meters.
 
+// About hitboxes: I think we should change it so that instead of searching
+// for the right hitbox when you need it, we generate all the hitboxes we need
+// before running the game based on the same or similar rules, and then just
+// access those from an array. It would be so much simpler, and obviously it
+// would be better for performance.
+
+// For now, let's not worry about physics or gameplay (what little there is now).
+// Instead, we should focus on getting rendering working first, since that is the
+// most complicated and hardest to get right. It also gives some ease of mind
+// since we can ignore a lot of stuff for now. Obviously we can go back to those
+// other things as soon as we get rendering done.
+
+// At some point, we should really take a look at multithreading. I don't think
+// we need a full on job system or anything, but just one helper thread during
+// initialization. We could easily load all the images and decompress them and
+// all that, and then do Vulkan on the other thread and start sending some of
+// those sprites to the GPU as soon as possible? I'm not entirely sure how that
+// would work, but it's something to think about.
+
+// I think the way we were storing tiles before was better.
+// The problem is, if we infer the position of a tile depending on where it is in the tile array, then we have to send a lot more data to the GPU than we would otherwise.
+// Obviously we could just create a new array every frame where each tile stores its position in the level, but then, why not just have that in the first place?
+// Then, just like we did in Legacy Fantasy, we could have a separate array for collisions, where the array is as big as the level. That way, we still get fast collision detection.
+// I have no idea what I was thinking by switching over to this new way of doing things.
+
+// I'm a little unsure about how much I should do to make sure I'm working in the correct coordinate system.
+// I remember having a really hard time with that in Legacy Fantasy.
+// At the same time, I feel like it's really easy to over-think things like that.
+
+// Is Vulkan 1.0 too much of a hassle? I can't use vkBindImageMemory. I think I'll still use it, but it'll just be harder than I initially realized.
+
 import "base:intrinsics"
 import "base:runtime"
 import "core:time"
@@ -48,7 +79,7 @@ vk_create_shader_stage :: proc(device: vk.Device, $path: string, stage: vk.Shade
         codeSize = len(file_data)*size_of(u32),
         pCode = raw_data(file_data),
     }
-    CHECK(vk.CreateShaderModule(device, &info, nil, &shader_stage.module))
+    VK_CHECK(vk.CreateShaderModule(device, &info, nil, &shader_stage.module))
 
     return
 }
@@ -63,6 +94,8 @@ Vk_Frame :: struct {
     sem_render_finished: vk.Semaphore,
     fence_in_flight: vk.Fence,
 }
+
+PIPELINE_COUNT :: 2
 
 Vk_Context :: struct {
     lib: dynlib.Library,
@@ -101,6 +134,41 @@ Vk_Context :: struct {
     frame_idx: int,
 
     pipeline_cache: vk.PipelineCache,
+
+    pipelines: [PIPELINE_COUNT]vk.Pipeline,
+    pipeline_layout: vk.PipelineLayout,
+
+    sampler: vk.Sampler,
+}
+
+// TODO: Do we want to keep this whole Vk_Buffer wrapper sceme from Legacy Fantasy, or do we want to do something else? It was something I came up with on a whim to solve the problems I was having at the time. I'm not entirely sure if it will hold up for the things I'll be doing now.
+
+Vk_Buffer_Mode :: enum {
+	None,
+	Write,
+	Read,
+}
+
+_Vk_Buffer :: struct {
+	handle: vk.Buffer,
+	size, offset, start: vk.DeviceSize,
+	device_memory: vk.DeviceMemory,
+	mapped_memory: rawptr,
+}
+
+when ODIN_DISABLE_ASSERT {
+	Vk_Buffer :: _Vk_Buffer
+} else {
+	Vk_Buffer :: struct {
+		using _: _Vk_Buffer,
+		mode: Vk_Buffer_Mode,
+	}
+}
+
+Uniforms :: struct {
+	viewport_size: [2]i32,
+	tileset_size: [2]i32,
+	tile_size: i32,
 }
 
 // Can be transmuted to win32.RECT
@@ -173,7 +241,7 @@ Sprite_Desc :: struct {
 	
 	vk_image: vk.Image,
 	vk_image_view: vk.ImageView,
-	vk_image_array_layers: uint,
+	vk_image_array_layers: u32,
 	vk_descriptor_set: vk.DescriptorSet,
 }
 
@@ -186,12 +254,12 @@ Anim :: struct {
 	ended: bool,
 }
 
-Entity_Type :: enum {
+Entity_Type :: enum u8 {
 	Player,
 	Boar,
 }
 
-Entity_State :: enum {
+Entity_State :: enum u8 {
 	Inactive,
 	Die,
 	Attack,
@@ -204,11 +272,13 @@ Entity_State :: enum {
 Entity :: struct {
 	anim: Anim,
 
-	pos: [2]i32,
+	pos: [2]f32,
 	start_pos: [2]i32,
-	pos_remainder: [2]f32,
 	vel: [2]f32,
-	dir: i32,
+
+	// TODO: Do I want to pack these more?
+
+	dir: i8,
 
 	type: Entity_Type,
 	state: Entity_State,
@@ -218,13 +288,12 @@ MAX_ENTITIES :: 128
 MAX_TILE_LAYERS :: 8
 TILE_SIZE :: 32
 
-// This stores the location of the tile in the texture atlas, NOT in the level.
-// The position of the tile in the level is inferred by where it is in the tile array.
-Tile :: distinct [2]i32
-
-Tile_Layer :: struct {
-	tiles: [^]Tile, // [level.size.x*level.size.y]Tile
+Tile :: struct {
+	atlas_pos: [2]i32,
+	level_pos: [2]i32,
 }
+
+Tile_Layer :: distinct []Tile
 
 Level :: struct {
 	size: [2]i32,
@@ -375,11 +444,6 @@ sprite_load :: proc(ctx: ^Context, $path: string) -> Sprite {
 						src_buf := slice.from_ptr((^u8)(src_buf_ptr), src_buf_size)
 
 						// Decompress the image data.
-						/*
-						Why is it returning such a bizarre value?
-						I think we need to figure out which one of these procedures we're actually supposed to call.
-						Unfortunately, this library doesn't seem to have any documentation, so doing that will take some work.
-						*/
 						res := zlib.inflate_from_byte_array(src_buf, &cell.dst_buf, false, int(cell.size.x*cell.size.y) * size_of(u32))
 						if res != nil {
 							switch res2 in res {
@@ -537,8 +601,6 @@ main :: proc() {
 
 	vk_ctx: Vk_Context
 	vk_init(&ctx, &vk_ctx)
-
-	load_level(&ctx)
 
 	last_tick := time.tick_now()
 
@@ -903,6 +965,11 @@ ase_string :: proc(s: ^ase.String) -> string {
 	return string(slice.bytes_from_ptr(rawptr(p), l))
 }
 
+Instance :: struct {
+	rect: Rect,
+	anim_frame_idx: i32,
+}
+
 vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
 	// vk_load_library
 	{
@@ -1079,28 +1146,28 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
 	    1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
 	}
 
-	queue_infos := make([dynamic]vk.DeviceQueueCreateInfo, 0, len(vk_ctx.queue_family_properties))
-	defer delete(queue_infos)
-	queue_count := 0
-	for props, queue_family_idx in vk_ctx.queue_family_properties {
-	    if props.queueCount > 0 {
-	        append(&queue_infos, vk.DeviceQueueCreateInfo{
-	            sType = .DEVICE_QUEUE_CREATE_INFO,
-	            queueFamilyIndex = u32(queue_family_idx),
-	            queueCount = props.queueCount,
-	            pQueuePriorities = raw_data(queue_priorities[:]),
-	        })
-	        queue_count += int(props.queueCount)
-	    }
-	}
-
 	device_extensions := [?]cstring{
 		"VK_KHR_swapchain",
 	}
 
-	// vk_create_device
+	// vk_create_device_and_get_device_queues
 	{
-		info := vk.DeviceCreateInfo{
+		queue_infos := make([dynamic]vk.DeviceQueueCreateInfo, 0, len(vk_ctx.queue_family_properties))
+		defer delete(queue_infos)
+		queue_count := 0
+		for props, queue_family_idx in vk_ctx.queue_family_properties {
+		    if props.queueCount > 0 {
+		        append(&queue_infos, vk.DeviceQueueCreateInfo{
+		            sType = .DEVICE_QUEUE_CREATE_INFO,
+		            queueFamilyIndex = u32(queue_family_idx),
+		            queueCount = props.queueCount,
+		            pQueuePriorities = raw_data(queue_priorities[:]),
+		        })
+		        queue_count += int(props.queueCount)
+		    }
+		}
+
+		device_info := vk.DeviceCreateInfo{
 		    sType = .DEVICE_CREATE_INFO,
 		    queueCreateInfoCount = u32(len(queue_infos)),
 		    pQueueCreateInfos = raw_data(queue_infos),
@@ -1108,24 +1175,21 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
 		    ppEnabledExtensionNames = raw_data(device_extensions[:]),
 		    pEnabledFeatures = &vk_ctx.physical_device_features,
 		}
-		VK_CHECK(vk.CreateDevice(vk_ctx.physical_device, &info, nil, &vk_ctx.device))
+		VK_CHECK(vk.CreateDevice(vk_ctx.physical_device, &device_info, nil, &vk_ctx.device))
 		vk.load_proc_addresses_device(vk_ctx.device)
+
+		vk_ctx.queues = make([]vk.Queue, queue_count, ctx.arena)
+	    queue_array_idx := 0
+	    for props, queue_family_idx in vk_ctx.queue_family_properties {
+	        for queue_idx in 0..<int(props.queueCount) {
+	            vk.GetDeviceQueue(vk_ctx.device, u32(queue_family_idx), u32(queue_idx), &vk_ctx.queues[queue_array_idx])
+	            queue_array_idx += 1
+	        }
+	    }
+
+	    vk_ctx.graphics_queue = vk_ctx.queues[0] // TODO
+	    vk_ctx.present_queue = vk_ctx.queues[0] // TODO
 	}
-
-	vk_ctx.queues = make([]vk.Queue, queue_count, ctx.arena)
-    queue_array_idx := 0
-    for props, queue_family_idx in vk_ctx.queue_family_properties {
-        for queue_idx in 0..<int(props.queueCount) {
-            vk.GetDeviceQueue(vk_ctx.device, u32(queue_family_idx), u32(queue_idx), &vk_ctx.queues[queue_array_idx])
-            queue_array_idx += 1
-        }
-    }
-
-    vk_ctx.graphics_queue = vk_ctx.queues[0] // TODO
-    vk_ctx.present_queue = vk_ctx.queues[0] // TODO
-
-    vk_ctx.swapchain_format = vk_ctx.surface_formats[0] // TODO
-    vk_ctx.swapchain_extent = vk_ctx.surface_capabilities.currentExtent
 
     // TODO: Figure out how to select surface based on whether it supports presentation.
     // supported: b32
@@ -1133,6 +1197,9 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
 
     // vk_create_swapchain
     {
+    	vk_ctx.swapchain_format = vk_ctx.surface_formats[0] // TODO
+    	vk_ctx.swapchain_extent = vk_ctx.surface_capabilities.currentExtent
+
         info := vk.SwapchainCreateInfoKHR {
             sType = .SWAPCHAIN_CREATE_INFO_KHR,
             surface = vk_ctx.surface,
@@ -1177,6 +1244,70 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
     	        },
     	    }, nil, &swapchain_image_view))
     	}
+    }
+
+    // vk_create_command_pool
+    {
+    	VK_CHECK(vk.CreateCommandPool(vk_ctx.device, &{
+    	    sType = .COMMAND_POOL_CREATE_INFO,
+    	    flags = {.TRANSIENT, .RESET_COMMAND_BUFFER},
+
+    	    // TODO:
+    	    // queueFamilyIndex = 0,
+    	}, nil, &vk_ctx.command_pool))
+    }
+
+    // vk_allocate_command_buffers
+    {
+    	command_buffers: [16]vk.CommandBuffer
+    	VK_CHECK(vk.AllocateCommandBuffers(
+    	    vk_ctx.device, 
+    	    &{ sType = .COMMAND_BUFFER_ALLOCATE_INFO, commandPool = vk_ctx.command_pool, commandBufferCount = u32(len(vk_ctx.frames))}, 
+    	    raw_data(command_buffers[:])))
+    	for &frame, idx in vk_ctx.frames {
+    	    frame.cb = command_buffers[idx]
+    	}
+    }
+
+    // vk_create_fences
+    {
+    	for &frame in vk_ctx.frames {
+    	    VK_CHECK(vk.CreateFence(vk_ctx.device, &{sType = .FENCE_CREATE_INFO, flags = {.SIGNALED} }, nil, &frame.fence_in_flight))
+    	}
+    }
+
+    // vk_create_semaphores
+    {
+    	for &frame in vk_ctx.frames {
+    	    VK_CHECK(vk.CreateSemaphore(vk_ctx.device, &{sType = .SEMAPHORE_CREATE_INFO}, nil, &frame.sem_image_available))
+    	    VK_CHECK(vk.CreateSemaphore(vk_ctx.device, &{sType = .SEMAPHORE_CREATE_INFO}, nil, &frame.sem_render_finished))
+    	}
+    }
+
+    // vk_create_sampler
+    {
+    	info := vk.SamplerCreateInfo{
+    		sType = .SAMPLER_CREATE_INFO,
+    		magFilter = .NEAREST,
+    		minFilter = .NEAREST,
+    		mipmapMode = .NEAREST,
+    		addressModeU = .REPEAT,
+    		addressModeV = .REPEAT,
+    		addressModeW = .REPEAT,
+    		compareOp = .ALWAYS,
+    		borderColor = .INT_OPAQUE_BLACK,
+    	};
+    	VK_CHECK(vk.CreateSampler(vk_ctx.device, &info, nil, &vk_ctx.sampler))
+    }
+
+    // vk_create_descriptor_set_layouts
+    {
+
+    }
+
+    // vk_create_pipeline_layout
+    {
+
     }
 
     // vk_create_render_pass
@@ -1229,45 +1360,7 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
         VK_CHECK(vk.CreateRenderPass(vk_ctx.device, &info, nil, &vk_ctx.render_pass))
     }
 
-    // vk_create_command_pool
-    {
-    	VK_CHECK(vk.CreateCommandPool(vk_ctx.device, &{
-    	    sType = .COMMAND_POOL_CREATE_INFO,
-    	    flags = {.TRANSIENT, .RESET_COMMAND_BUFFER},
-
-    	    // TODO:
-    	    // queueFamilyIndex = 0,
-    	}, nil, &vk_ctx.command_pool))
-    }
-
-    // vk_create_command_buffers
-    {
-    	command_buffers: [16]vk.CommandBuffer
-    	VK_CHECK(vk.AllocateCommandBuffers(
-    	    vk_ctx.device, 
-    	    &{ sType = .COMMAND_BUFFER_ALLOCATE_INFO, commandPool = vk_ctx.command_pool, commandBufferCount = u32(len(vk_ctx.frames))}, 
-    	    raw_data(command_buffers[:])))
-    	for &frame, idx in vk_ctx.frames {
-    	    frame.cb = command_buffers[idx]
-    	}
-    }
-
-    // vk_create_fences
-    {
-    	for &frame in vk_ctx.frames {
-    	    VK_CHECK(vk.CreateFence(vk_ctx.device, &{sType = .FENCE_CREATE_INFO, flags = {.SIGNALED} }, nil, &frame.fence_in_flight))
-    	}
-    }
-
-    // vk_create_semaphores
-    {
-    	for &frame in vk_ctx.frames {
-    	    VK_CHECK(vk.CreateSemaphore(vk_ctx.device, &{sType = .SEMAPHORE_CREATE_INFO}, nil, &frame.sem_image_available))
-    	    VK_CHECK(vk.CreateSemaphore(vk_ctx.device, &{sType = .SEMAPHORE_CREATE_INFO}, nil, &frame.sem_render_finished))
-    	}
-    }
-
-    // vk_create_swapchain_framebuffers
+    // vk_create_framebuffers
     {
     	vk_ctx.swapchain_framebuffers = make([]vk.Framebuffer, len(vk_ctx.swapchain_images), ctx.arena)
     	for idx in 0..<len(vk_ctx.swapchain_images) {
@@ -1292,6 +1385,351 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
     {
     	VK_CHECK(vk.CreatePipelineCache(vk_ctx.device, &{sType = .PIPELINE_CACHE_CREATE_INFO}, nil, &vk_ctx.pipeline_cache))
     }
+
+	// vk_create_graphics_pipelines
+	{
+		dynamic_state_info := vk.PipelineDynamicStateCreateInfo{
+			sType = .PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+		};
+		input_assembly_info := vk.PipelineInputAssemblyStateCreateInfo{
+			sType = .PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+			topology = .TRIANGLE_LIST,
+		}
+		viewport := vk.Viewport{
+			width = f32(vk_ctx.swapchain_extent.width),
+			height = f32(vk_ctx.swapchain_extent.height),
+			maxDepth = 1.0,
+		};
+		scissor := vk.Rect2D{
+			extent = vk_ctx.swapchain_extent,
+		}
+		viewport_info := vk.PipelineViewportStateCreateInfo{
+			sType = .PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+			viewportCount = 1,
+			pViewports = &viewport,
+			scissorCount = 1,
+			pScissors = &scissor,
+		}
+		rasterization_info := vk.PipelineRasterizationStateCreateInfo{
+			sType = .PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+			cullMode = {.BACK},
+			frontFace = .COUNTER_CLOCKWISE,
+			lineWidth = 1.0,
+		}
+		multisample_info := vk.PipelineMultisampleStateCreateInfo{
+			sType = .PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+			rasterizationSamples = {._1},
+		}
+		blend_attachment_info := vk.PipelineColorBlendAttachmentState{
+			blendEnable = true,
+			srcColorBlendFactor = .SRC_ALPHA,
+			dstColorBlendFactor = .ONE_MINUS_SRC_ALPHA,
+			colorBlendOp = .ADD,
+			srcAlphaBlendFactor = .ZERO,
+			dstAlphaBlendFactor = .ZERO,
+			alphaBlendOp = .ADD,
+			colorWriteMask = {.R, .G, .B, .A},
+		}
+		blend_info := vk.PipelineColorBlendStateCreateInfo{
+			sType = .PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+			attachmentCount = 1,
+			pAttachments = &blend_attachment_info,
+		}
+
+		graphics_pipeline_info := vk.GraphicsPipelineCreateInfo{
+			sType = .GRAPHICS_PIPELINE_CREATE_INFO,
+			pInputAssemblyState = &input_assembly_info,
+			pViewportState = &viewport_info,
+			pRasterizationState = &rasterization_info,
+			pMultisampleState = &multisample_info,
+			pColorBlendState = &blend_info,
+			pDynamicState = &dynamic_state_info,
+			layout = vk_ctx.pipeline_layout, // TODO
+			renderPass = vk_ctx.render_pass,
+		};
+		when VK_DISABLE_PIPELINE_OPTIMIZATION {
+			graphics_pipeline_info.flags += vk.PipelineCreateFlags{.DISABLE_OPTIMIZATION}
+		}
+
+		// VulkanCreateGraphicsPipelineTile
+		tile_vert := vk_create_shader_stage(vk_ctx.device, "build/shaders/tile_vert.spv", .VERTEX)
+		defer vk.DestroyShaderModule(vk_ctx.device, tile_vert.module, nil)
+		tile_frag := vk_create_shader_stage(vk_ctx.device, "build/shaders/tile_frag.spv", .FRAGMENT)
+		defer vk.DestroyShaderModule(vk_ctx.device, tile_frag.module, nil)
+		tile_shader_stages := [?]vk.PipelineShaderStageCreateInfo{
+			tile_vert,
+			tile_frag,
+		}
+		tile_vertex_input_bindings := [?]vk.VertexInputBindingDescription{
+			{
+				binding = 0,
+				stride = size_of(Tile),
+				inputRate = .INSTANCE,
+			},
+		}
+		tile_vertex_attributes := [?]vk.VertexInputAttributeDescription{
+			{
+				location = 0,
+				binding = 0,
+				format = .R32G32_SINT,
+				offset = 0, // offset = offsetof(Tile, src),
+			},
+
+			// TODO: How are we going to do this?
+			// The way we're doing things now is,
+			// we no longer store dst in each tile.
+			// Instead, it is inferred by the position
+			// in the level. Do we calculate it and then
+			// put it here? But then at that point, why
+			// not just include it in the tile? Alternatively,
+			// we could pass the index of the tile, along with
+			// the width and height of the level. That way,
+			// we could calculate the position in the shader,
+			// which we have to do anyway of course because
+			// of normalized device coordinates.
+
+			// {
+			// 	location = 1,
+			// 	binding = 0,
+			// 	format = VK_FORMAT_R32G32_SINT,
+			// 	offset = offsetof(Tile, dst),
+			// },
+		}
+		tile_vertex_input_info := vk.PipelineVertexInputStateCreateInfo{
+			sType = .PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+			vertexBindingDescriptionCount = u32(len(tile_vertex_input_bindings)),
+			pVertexBindingDescriptions = raw_data(tile_vertex_input_bindings[:]),
+			vertexAttributeDescriptionCount = u32(len(tile_vertex_attributes)),
+			pVertexAttributeDescriptions = raw_data(tile_vertex_attributes[:]),
+		}
+		tile_graphics_pipeline_info := graphics_pipeline_info
+		tile_graphics_pipeline_info.stageCount = u32(len(tile_shader_stages))
+		tile_graphics_pipeline_info.pStages = raw_data(tile_shader_stages[:])
+		tile_graphics_pipeline_info.pVertexInputState = &tile_vertex_input_info
+
+		// VulkanCreateGraphicsPipelineEntity
+		entity_vert := vk_create_shader_stage(vk_ctx.device, "build/shaders/entity_vert.spv", .VERTEX)
+		defer vk.DestroyShaderModule(vk_ctx.device, entity_vert.module, nil)
+		entity_frag := vk_create_shader_stage(vk_ctx.device, "build/shaders/entity_frag.spv", .FRAGMENT)
+		defer vk.DestroyShaderModule(vk_ctx.device, entity_frag.module, nil)
+		entity_shader_stages := [?]vk.PipelineShaderStageCreateInfo{
+			entity_vert,
+			entity_frag,
+		}
+		entity_vertex_input_bindings := [?]vk.VertexInputBindingDescription{
+			{
+				binding = 0,
+				stride = size_of(Instance),
+				inputRate = .INSTANCE,
+			},
+		}
+		entity_vertex_attributes := [?]vk.VertexInputAttributeDescription{
+			{
+				location = 0,
+				binding = 0,
+				format = .R32G32B32A32_SINT,
+				offset = u32(offset_of(Instance, rect)),
+			},
+			{
+				location = 1,
+				binding = 0,
+				format = .R32_SINT,
+				offset = u32(offset_of(Instance, anim_frame_idx)),
+			},
+		}
+		entity_vertex_input_info := vk.PipelineVertexInputStateCreateInfo{
+			sType = .PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+			vertexBindingDescriptionCount = u32(len(entity_vertex_input_bindings)),
+			pVertexBindingDescriptions = raw_data(entity_vertex_input_bindings[:]),
+			vertexAttributeDescriptionCount = u32(len(entity_vertex_attributes)),
+			pVertexAttributeDescriptions = raw_data(entity_vertex_attributes[:]),
+		}
+		entity_graphics_pipeline_info := graphics_pipeline_info
+		entity_graphics_pipeline_info.stageCount = u32(len(entity_shader_stages))
+		entity_graphics_pipeline_info.pStages = raw_data(entity_shader_stages[:])
+		entity_graphics_pipeline_info.pVertexInputState = &entity_vertex_input_info
+
+		infos := [PIPELINE_COUNT]vk.GraphicsPipelineCreateInfo{
+			tile_graphics_pipeline_info,
+			entity_graphics_pipeline_info,
+		}
+
+		VK_CHECK(vk.CreateGraphicsPipelines(vk_ctx.device, vk_ctx.pipeline_cache, u32(len(infos)), raw_data(infos[:]), nil, raw_data(vk_ctx.pipelines[:])))
+
+	}
+
+	load_level(ctx)
+
+	// vk_create_static_staging_buffer
+	{
+		for sprite, sd in ctx.sprites {
+			for frame in sprite.frames {
+				for cell in frame.cells {
+					vk_ctx.static_staging_buffer.size += cell.size.x*cell.size.y * size_of(u32)
+				}
+			}
+		}
+		vk_ctx.static_staging_buffer.size += size_of(Uniforms)
+		for tile_layer in ctx.tile_layers {
+			vk_ctx.static_staging_buffer.size += len(tile_layer.tiles)*size_of(Tile)
+		}
+
+		vk_ctx.static_staging_buffer = vk_create_buffer(vk_ctx, vk_ctx.static_staging_buffer.size, {.TRANSFER_SRC}, {.HOST_VISIBLE, .HOST_COHERENT})
+
+		VulkanMapBufferMemory(&vk_ctx, &vk_ctx.static_staging_buffer);
+
+		for (size_t sprite_idx = 0; sprite_idx < MAX_SPRITES; sprite_idx += 1) 
+		{
+			SpriteDesc* sd = SpriteGetDesc(ctx, (Sprite){sprite_idx});
+			if (sd) 
+			{
+				for (size_t frame_idx = 0; frame_idx < sd->num_frames; frame_idx += 1) 
+				{
+					for (size_t cell_idx = 0; cell_idx < sd->frames[frame_idx].num_cells; cell_idx += 1) 
+					{
+						SpriteCell* cell = &sd->frames[frame_idx].cells[cell_idx];
+						VulkanCopyBuffer(cell->size.x*cell->size.y * sizeof(uint32_t), cell->dst_buf, &vk_ctx.static_staging_buffer);
+
+						SDL_free(cell->dst_buf); 
+						cell->dst_buf = NULL;
+					}
+				}
+			}
+		}
+		ivec2s tileset_size = GetTilesetDimensions(ctx, spr_tiles);
+		Uniforms uniforms = {
+			.viewport_size = ctx->viewport_size,
+			.tileset_size = tileset_size,
+			.tile_size = 16,
+		};
+		VulkanCopyBuffer(sizeof(uniforms), &uniforms, &vk_ctx.static_staging_buffer);
+		for (size_t tile_layer_idx = 0; tile_layer_idx < ctx->level.num_tile_layers; tile_layer_idx += 1) 
+		{
+			TileLayer* tile_layer = &ctx->level.tile_layers[tile_layer_idx];
+			VulkanCopyBuffer(tile_layer->num_tiles*sizeof(Tile), tile_layer->tiles, &vk_ctx.static_staging_buffer);
+		}
+
+		SDL_assert(vk_ctx.static_staging_buffer.offset == vk_ctx.static_staging_buffer.size);
+		VulkanUnmapBufferMemory(&vk_ctx, &vk_ctx.static_staging_buffer);
+	}
+
+	// vk_create_images
+	{
+		memory_offset: u64
+		for sprite, sd in ctx.sprites {
+			info := vk.ImageCreateInfo{
+				sType = .IMAGE_CREATE_INFO,
+				imageType = .D2,
+				format = .R8G8B8A8_SRGB,
+				extent = vk.Extent3D{u32(sd.size.x), u32(sd.size.y), 1},
+				mipLevels = 1,
+				samples = {._1},
+				usage = {.TRANSFER_DST, .USAGE_SAMPLED},
+			}
+
+			// Different frames might have different amounts of cells.
+			for frame in sd.frames {
+				info.arrayLayers += u32(len(frame.cells))
+			}
+			sd.vk_image_array_layers = info.arrayLayers
+
+			VK_CHECK(vk.CreateImage(vk_ctx.device, &info, NULL, &sd->vk_image))
+
+			mem_req: vk.MemoryRequirements
+			vk.GetImageMemoryRequirements(vk_ctx.device, sd.vk_image, &mem_req)
+			memory_offset = mem.align_forward(memory_offset, u64(mem_req.alignment))
+			memory_offset += u64(mem_req.size)
+		}
+
+		allocate_info := vk.MemoryAllocateInfo{
+			sType = .MEMORY_ALLOCATE_INFO,
+			allocationSize = memory_offset,
+			memoryTypeIndex = vk_get_memory_type_idx(vk_ctx, &mem_reqs[0], {.DEVICE_LOCAL}),
+		};
+		VK_CHECK(vk.AllocateMemory(vk_ctx.device, &allocate_info, nil, &vk_ctx.image_memory))
+
+		for &bind_info in bind_infos
+		{
+			bind_info.memory = vk_ctx.image_memory
+		}
+		VK_CHECK(vk.BindImageMemory2(vk_ctx.device, (uint32_t)ctx->num_sprites, bind_infos));
+
+		for (size_t sprite_idx = 0; sprite_idx < MAX_SPRITES; sprite_idx += 1) 
+		{
+			SpriteDesc* sd = SpriteGetDesc(ctx, (Sprite){sprite_idx});
+			if (sd) 
+			{
+				bool is_tileset = false;
+				is_tileset = sprite_idx == spr_tiles.idx;
+				if (is_tileset) 
+				{
+					SDL_assert(sd->vk_image_array_layers == 1);
+					VkImageViewCreateInfo info = 
+					{
+						.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+						.image = sd->vk_image,
+						.viewType = VK_IMAGE_VIEW_TYPE_2D,
+						.format = VK_FORMAT_R8G8B8A8_SRGB,
+						.subresourceRange = 
+						{
+							.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+							.baseMipLevel = 0,
+							.levelCount = 1,
+							.baseArrayLayer = 0,
+							.layerCount = 1,
+						},
+					};
+					VK_CHECK(vkCreateImageView(vk_ctx.device, &info, NULL, &sd->vk_image_view));
+				} 
+				else 
+				{
+					VkImageViewCreateInfo info = 
+					{
+						.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+						.image = sd->vk_image,
+						.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+						.format = VK_FORMAT_R8G8B8A8_SRGB,
+						.subresourceRange = 
+						{
+							.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+							.baseMipLevel = 0,
+							.levelCount = 1,
+							.baseArrayLayer = 0,
+							.layerCount = sd->vk_image_array_layers,
+						},
+					};
+					VK_CHECK(vkCreateImageView(vk_ctx.device, &info, NULL, &sd->vk_image_view));
+				}
+			}
+		}
+	}
+
+	// vk_create_descriptor_pool
+	{
+
+	}
+
+	// vk_create_uniform_buffer
+	{
+
+	}
+
+	// vk_alloc_and_write_descriptor_sets
+	{
+
+	}
+
+	// vk_create_dynamic_staging_buffer
+	{
+
+	}
+
+	// vk_create_vertex_buffer
+	{
+
+	}
+
+
 }
 
 load_level :: proc(ctx: ^Context) {
@@ -1391,4 +1829,185 @@ load_level :: proc(ctx: ^Context) {
 			}
 		}
 	}
+}
+
+vk_get_memory_type_idx :: proc(vk_ctx: ^Vk_Context, VkMemoryRequirements* mem_req, properties: vk.MemoryPropertyFlags, loc := #caller_location) -> (memory_type_idx: u32) {
+    found := false
+    for memory_type_idx = 0; memory_type_idx < vk_ctx.physical_device_memory_properties.memoryTypeCount; memory_type_idx += 1 
+    {
+        if (mem_req.memoryTypeBits & (1 << memory_type_idx)) && (vk_ctx.physical_device_memory_properties.memoryTypes[int(memory_type_idx)].propertyFlags & properties){
+            found = true
+            break
+        }
+    }
+    assert(found, loc=loc)
+    return
+}
+
+vk_create_shader_stage_from_path :: #force_inline proc(device: vk.Device, stage: vk.ShaderStageFlags, $path: string) -> vk.PipelineShaderStageCreateInfo {
+	data := #load(path)
+	return vk_create_shader_stage_from_data(device, stage, data)
+}
+
+vk_create_shader_stage_from_data :: proc(device: vk.Device, stage: vk.ShaderStageFlags, data: []byte) -> (res: vk.PipelineShaderStageCreateInfo) {
+	res = vk.VkPipelineShaderStageCreateInfo{
+	    sType = .PIPELINE_SHADER_STAGE_CREATE_INFO,
+	    stage = stage,
+	    pName = "main",
+	}
+
+	info := vk.ShaderModuleCreateInfo{
+	    sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+	    codeSize = u32(len(data)),
+	    pCode = (^u32)(raw_data(data)),
+	}
+	VK_CHECK(vk.CreateShaderModule(device, &info, nil, &res.module))
+
+	return
+}
+
+vk_create_shader_stage :: proc {
+	vk_create_shader_stage_from_path,
+	vk_create_shader_stage_from_data,
+}
+
+vk_create_buffer :: proc(vk_ctx: ^Vk_Context, size: vk.DeviceSize, usage: vk.BufferUsageFlags, memory_properties: vk.MemoryPropertyFlags) -> (res: Vk_Buffer)
+{
+	res = Vk_Buffer{size = size}
+	{
+		queue_family_idx := u32(0) // Because I already know I will only ever use the graphics queue family, which is always the first one.
+		buffer_info := vk.BufferCreateInfo{
+			sType = .BUFFER_CREATE_INFO,
+			size = size,
+			usage = usage,
+
+			queueFamilyIndexCount = 1,
+			pQueueFamilyIndices = &queue_family_idx,
+		};
+		VK_CHECK(vk.CreateBuffer(vk_ctx.device, &buffer_info, nil, &res.handle));
+	}
+	{
+		mem_req: vk.MemoryRequirements
+		vk.GetBufferMemoryRequirements(vk_ctx.device, res.handle, &mem_req)
+		memory_type_idx := vk_get_memory_type_idx(vk, &mem_req, memory_properties)
+		mem_info := vk.MemoryAllocateInfo{
+			sType = .MEMORY_ALLOCATE_INFO,
+			allocationSize = mem_req.size,
+			memoryTypeIndex = memory_type_idx,
+		}
+		VK_CHECK(vk.AllocateMemory(vk_ctx.device, &mem_info, nil, &res.memory))
+	}
+	{
+		memory_offset := vk.DeviceSize(0)
+		VK_CHECK(vk.BindBufferMemory(vk_ctx.device, res.handle, res.memory, memory_offset))
+	}
+	return
+}
+
+vk_destroy_buffer :: proc(vk_ctx: ^Vk_Context, buffer: ^Vk_Buffer) 
+{
+	assert(buffer.mapped_memory == nil)
+	assert(buffer.handle != nil)
+	assert(buffer.memory != nil)
+
+	vk.DestroyBuffer(vk_ctx.device, buffer.handle, nil)
+	vk.FreeMemory(vk_ctx.device, buffer.memory, nil)
+
+	buffer^ = {}
+}
+
+/**
+ * If the functions below seem a little strange, that's because they are.
+ * Normally, you wouldn't mess with buffer or image memory directly in this way.
+ * Instead, you would use what's called a "render graph" which handles memory management for you, as well as synchronization.
+ * But in my view, doing things that way defeats the purpose of using Vulkan. Please read postmortem.md if you want to learn more.
+
+ * The basic idea is that it is never the case that you want to read from or write to a buffer at the same time.
+ * For example, let's say I want to transfer some vertices to the GPU.
+ * In order to do that in Vulkan, you can't *just* say glBufferData or something like you can in OpenGL (Direct3D11 has a similar thing). Instead, you have to do the following:
+	
+	1. Create and allocate a vertex buffer and a staging buffer, where the staging buffer has at least as much memory as the vertex buffer.
+	2. Map the vertices to the staging buffer.
+	3. Transfer both buffers to the GPU.
+	4. Copy vertices from the staging buffer to the vertex buffer.
+ 
+ * The above list glosses over many details, but whatever, you get the general idea.
+ * To start off, in (2) it is clearly the case that there is absolutely no reason why I would want to read vertices from the staging buffer, as nothing has been written yet!
+ * Furthermore, once the vertices have been written to the staging buffer, there is no reason why I'd want to write to it anymore. Writing again before first reading from it would cause the vertices I'd just written to become invalid.
+ * In the same way, until I have transferred the vertices from the staging buffer to the vertex buffer, there is no reason why I'd want to read vertices from the vertex buffer.
+
+ * Given the above, it would seem like a good idea to assign each buffer a mode.
+ * What this mode is doesn't actually matter, as Vulkan will do whatever you tell it to, regardless of whether it makes sense.
+ * However, for debugging purposes, we can assert that a buffer only be used for particular purposes based on which mode it is in.
+ * 
+ * Furthermore, we also give each buffer an 'offset' that automatically advances with each read or write, and also that determines where the next read or write will happen.
+ * 'start' works the same way, except it doesn't get automatically advanced.
+ * 
+ * If the above explanation isn't clear, I would strongly recommend reading the code below. Having already read the above explanation, you should be able to understand it just fine.
+*/
+
+vk_map_buffer_memory :: proc(vk_ctx: ^Vk_Context, buffer: ^Vk_Buffer) {
+	when !ODIN_DISABLE_ASSERT {
+		assert(buffer.mapped_memory != nil)
+		assert(buffer.mode == .None)
+		buffer.mode = .Write
+	}
+	VK_CHECK(vk.MapMemory(vk_ctx.device, buffer.memory, buffer.start + buffer.offset, buffer.size - buffer.start, 0, &buffer.mapped_memory))
+}
+
+vk_unmap_buffer_memory :: proc(vk_ctx: ^Vk_Context, buffer: ^Vk_Buffer) {
+	when !ODIN_DISABLE_ASSERT {
+		assert(buffer.mapped_memory != nil)
+		assert(buffer->mode == .Write)
+		buffer->mode = .None
+	}
+	vk.UnmapMemory(vk_ctx.device, buffer.memory)
+	buffer.mapped_memory = NULL
+	buffer.offset = 0
+}
+
+vk_copy_buffer :: proc(src_size: vk.DeviceSize, src: rawptr, buffer: ^Vk_Buffer) {
+	when !ODIN_DISABLE_ASSERT {
+		assert(src_size > 0)
+		assert(buffer.mapped_memory)
+		assert(buffer.offset + src_size <= buffer.size - buffer.start)
+		assert(buffer.mode == .Write)
+	}
+
+	mapped_memory := buffer.mapped_memory
+	mem.copy(rawptr(uintptr(mapped_memory) + uintptr(buffer.start) + uintptr(buffer.offset)), src, int(src_size))
+	buffer.offset += src_size
+}
+
+vk_cmd_copy_buffer :: proc(cb: vk.CommandBuffer, src, dst: ^Vk_Buffer, size: vk.DeviceSize) {
+	when !ODIN_DISABLE_ASSERT {
+		assert(src.mode == .None || src.mode == .Read)
+		src.mode = .Read
+		assert(dst.mode == .None || dst.mode == .Write)
+		dst.mode = .Write		
+	}
+	region := vk.BufferCopy{
+		srcOffset = src.start + src.offset,
+		dstOffset = dst.start + dst.offset,
+		size = min(size, min(src.size - (src.start + src.offset), dst.size - (dst.start + dst.offset))),
+	}
+	assert(region.size != 0)
+	vk.CmdCopyBuffer(cb, src.handle, dst.handle, 1, &region)
+	src.offset += region.size
+	dst.offset += region.size
+}
+
+vk_reset_buffer :: proc(buffer: ^Vk_Buffer) {
+	when !ODIN_DISABLE_ASSERT {
+		assert(buffer.mode != .None)
+		if (buffer.mapped_memory != nil)
+		{
+			buffer.mode = (buffer.mode == .Write) ? .Read : .Write
+		}
+		else
+		{
+			buffer.mode = .None
+		}
+	}
+	buffer.offset = 0
 }
