@@ -35,6 +35,8 @@ package jo
 
 // Is Vulkan 1.0 too much of a hassle? I can't use vkBindImageMemory. I think I'll still use it, but it'll just be harder than I initially realized.
 
+// When it comes to shaders, would it not be better to have a separate program build all the shaders, so that way the main program doesn't have to know anything about the shader files? The only thing is, it would be nice to have live shader editing. I'm not sure what to do here. I guess it'll become clear later on.
+
 import "base:intrinsics"
 import "base:runtime"
 import "core:time"
@@ -65,23 +67,6 @@ VK_DISABLE_PIPELINE_OPTIMIZATION :: #config(VK_DISABLE_PIPELINE_OPTIMIZATION, VK
 
 VK_CHECK :: #force_inline proc(res: vk.Result, loc := #caller_location) {
     assert(res == .SUCCESS, loc=loc)
-}
-
-vk_create_shader_stage :: proc(device: vk.Device, $path: string, stage: vk.ShaderStageFlag) -> (shader_stage: vk.PipelineShaderStageCreateInfo) {
-    shader_stage.sType = .PIPELINE_SHADER_STAGE_CREATE_INFO
-    shader_stage.stage = {stage}
-    shader_stage.pName = "main"
-
-    file_data := #load(path, []u32)
-
-    info := vk.ShaderModuleCreateInfo { 
-        sType = .SHADER_MODULE_CREATE_INFO,
-        codeSize = len(file_data)*size_of(u32),
-        pCode = raw_data(file_data),
-    }
-    VK_CHECK(vk.CreateShaderModule(device, &info, nil, &shader_stage.module))
-
-    return
 }
 
 vk_destroy_shader_stage :: proc(device: vk.Device, shader_stage: vk.PipelineShaderStageCreateInfo) {
@@ -139,6 +124,11 @@ Vk_Context :: struct {
     pipeline_layout: vk.PipelineLayout,
 
     sampler: vk.Sampler,
+
+    static_staging_buffer: Vk_Buffer,
+    dynamic_staging_buffer: Vk_Buffer,
+
+    image_memory: vk.DeviceMemory,
 }
 
 // TODO: Do we want to keep this whole Vk_Buffer wrapper sceme from Legacy Fantasy, or do we want to do something else? It was something I came up with on a whim to solve the problems I was having at the time. I'm not entirely sure if it will hold up for the things I'll be doing now.
@@ -177,7 +167,7 @@ Rect :: struct {
 	max: [2]i32,
 }
 
-width :: proc "contextless" (ctx: Context) -> int {
+width :: proc "contextless" (ctx: ^Context) -> int {
 	when !JO_FULLSCREEN {
 		return ctx.monitor.w/2
 	} else {
@@ -185,7 +175,7 @@ width :: proc "contextless" (ctx: Context) -> int {
 	}
 }
 
-height :: proc "contextless" (ctx: Context) -> int {
+height :: proc "contextless" (ctx: ^Context) -> int {
 	when !JO_FULLSCREEN {
 		return ctx.monitor.h/2
 	} else {
@@ -273,7 +263,7 @@ Entity :: struct {
 	anim: Anim,
 
 	pos: [2]f32,
-	start_pos: [2]i32,
+	start_pos: [2]f32,
 	vel: [2]f32,
 
 	// TODO: Do I want to pack these more?
@@ -293,7 +283,9 @@ Tile :: struct {
 	level_pos: [2]i32,
 }
 
-Tile_Layer :: distinct []Tile
+Tile_Layer :: struct {
+	tiles: []Tile,
+}
 
 Level :: struct {
 	size: [2]i32,
@@ -477,11 +469,16 @@ sprite_load :: proc(ctx: ^Context, $path: string) -> Sprite {
 }
 
 // assets/legacy_fantasy_high_forest/Folder1/Folder2/Folder2.aseprite => Folder1/Folder2
+// assets/legacy_fantasy_high_forest/Assets/SpriteName.aseprite => SpriteName
 sprite_from_path :: proc(path: string) -> Sprite {
 	lo := len("assets/legacy_fantasy_high_forest/")
 	hi := len(path) - len(".aseprite")
-	for path[hi] != '/' {
-		hi -= 1
+	// HACK: Shouldn't we just do this based on whether there are multiple sprites in the same folder?
+	// But then we would no longer be able to do this all in one procedure isolated from everything else.
+	if (len(path) > lo + len("Assets/") && path[lo:len("Assets/")] != "Assets") || (len(path) <= lo + len("Assets/")) {
+		for path[hi] != '/' {
+			hi -= 1
+		}
 	}
 	return Sprite(path[lo:hi])
 }
@@ -844,7 +841,7 @@ gamepad_set_vibration :: proc(ctx: ^Context, left_motor, right_motor: f32, loc :
 	assert(res, "Failed to set vibration.", loc)
 }
 
-sprite_get_origin :: proc "contextless" (sd: Sprite_Desc, dir: i32) -> [2]i32 {
+sprite_get_origin :: proc "contextless" (sd: Sprite_Desc, dir: i8) -> [2]i32 {
 	origin := sd.origin
 	if (dir == -1) 
 	{
@@ -1452,9 +1449,9 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
 		}
 
 		// VulkanCreateGraphicsPipelineTile
-		tile_vert := vk_create_shader_stage(vk_ctx.device, "build/shaders/tile_vert.spv", .VERTEX)
+		tile_vert := vk_create_shader_stage(vk_ctx.device, {.VERTEX}, "build/shaders/tile_vert.spv")
 		defer vk.DestroyShaderModule(vk_ctx.device, tile_vert.module, nil)
-		tile_frag := vk_create_shader_stage(vk_ctx.device, "build/shaders/tile_frag.spv", .FRAGMENT)
+		tile_frag := vk_create_shader_stage(vk_ctx.device, {.FRAGMENT}, "build/shaders/tile_frag.spv")
 		defer vk.DestroyShaderModule(vk_ctx.device, tile_frag.module, nil)
 		tile_shader_stages := [?]vk.PipelineShaderStageCreateInfo{
 			tile_vert,
@@ -1508,9 +1505,9 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
 		tile_graphics_pipeline_info.pVertexInputState = &tile_vertex_input_info
 
 		// VulkanCreateGraphicsPipelineEntity
-		entity_vert := vk_create_shader_stage(vk_ctx.device, "build/shaders/entity_vert.spv", .VERTEX)
+		entity_vert := vk_create_shader_stage(vk_ctx.device, {.VERTEX}, "build/shaders/entity_vert.spv")
 		defer vk.DestroyShaderModule(vk_ctx.device, entity_vert.module, nil)
-		entity_frag := vk_create_shader_stage(vk_ctx.device, "build/shaders/entity_frag.spv", .FRAGMENT)
+		entity_frag := vk_create_shader_stage(vk_ctx.device, {.FRAGMENT}, "build/shaders/entity_frag.spv")
 		defer vk.DestroyShaderModule(vk_ctx.device, entity_frag.module, nil)
 		entity_shader_stages := [?]vk.PipelineShaderStageCreateInfo{
 			entity_vert,
@@ -1563,60 +1560,55 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
 	// vk_create_static_staging_buffer
 	{
 		for sprite, sd in ctx.sprites {
-			for frame in sprite.frames {
+			for frame in sd.frames {
 				for cell in frame.cells {
-					vk_ctx.static_staging_buffer.size += cell.size.x*cell.size.y * size_of(u32)
+					vk_ctx.static_staging_buffer.size += vk.DeviceSize(cell.size.x*cell.size.y * size_of(u32))
 				}
 			}
 		}
 		vk_ctx.static_staging_buffer.size += size_of(Uniforms)
-		for tile_layer in ctx.tile_layers {
-			vk_ctx.static_staging_buffer.size += len(tile_layer.tiles)*size_of(Tile)
+		for tile_layer in ctx.level.tile_layers {
+			vk_ctx.static_staging_buffer.size += vk.DeviceSize(len(tile_layer.tiles)*size_of(Tile))
 		}
 
 		vk_ctx.static_staging_buffer = vk_create_buffer(vk_ctx, vk_ctx.static_staging_buffer.size, {.TRANSFER_SRC}, {.HOST_VISIBLE, .HOST_COHERENT})
 
-		VulkanMapBufferMemory(&vk_ctx, &vk_ctx.static_staging_buffer);
+		vk_map_buffer_memory(vk_ctx, &vk_ctx.static_staging_buffer)
 
-		for (size_t sprite_idx = 0; sprite_idx < MAX_SPRITES; sprite_idx += 1) 
-		{
-			SpriteDesc* sd = SpriteGetDesc(ctx, (Sprite){sprite_idx});
-			if (sd) 
-			{
-				for (size_t frame_idx = 0; frame_idx < sd->num_frames; frame_idx += 1) 
-				{
-					for (size_t cell_idx = 0; cell_idx < sd->frames[frame_idx].num_cells; cell_idx += 1) 
-					{
-						SpriteCell* cell = &sd->frames[frame_idx].cells[cell_idx];
-						VulkanCopyBuffer(cell->size.x*cell->size.y * sizeof(uint32_t), cell->dst_buf, &vk_ctx.static_staging_buffer);
-
-						SDL_free(cell->dst_buf); 
-						cell->dst_buf = NULL;
-					}
+		for sprite, sd in ctx.sprites {
+			for frame in sd.frames {
+				for &cell in frame.cells {
+					vk_copy_buffer(cell.dst_buf, &vk_ctx.static_staging_buffer)
+					bytes.buffer_destroy(&cell.dst_buf)
 				}
 			}
 		}
-		ivec2s tileset_size = GetTilesetDimensions(ctx, spr_tiles);
-		Uniforms uniforms = {
-			.viewport_size = ctx->viewport_size,
-			.tileset_size = tileset_size,
-			.tile_size = 16,
-		};
-		VulkanCopyBuffer(sizeof(uniforms), &uniforms, &vk_ctx.static_staging_buffer);
-		for (size_t tile_layer_idx = 0; tile_layer_idx < ctx->level.num_tile_layers; tile_layer_idx += 1) 
+		tileset_dimensions: [2]i32 = ---
 		{
-			TileLayer* tile_layer = &ctx->level.tile_layers[tile_layer_idx];
-			VulkanCopyBuffer(tile_layer->num_tiles*sizeof(Tile), tile_layer->tiles, &vk_ctx.static_staging_buffer);
+			tileset := ctx.sprites["Tiles"]
+			tileset_dimensions = tileset.size
+		}
+		uniforms := Uniforms{
+			viewport_size = {i32(width(ctx)), i32(height(ctx))},
+			tileset_size = tileset_dimensions,
+			tile_size = TILE_SIZE,
+		}
+		vk_copy_buffer(size_of(uniforms), &uniforms, &vk_ctx.static_staging_buffer)
+		for tile_layer in ctx.level.tile_layers {
+			vk_copy_buffer(tile_layer.tiles, &vk_ctx.static_staging_buffer)
 		}
 
-		SDL_assert(vk_ctx.static_staging_buffer.offset == vk_ctx.static_staging_buffer.size);
-		VulkanUnmapBufferMemory(&vk_ctx, &vk_ctx.static_staging_buffer);
+		assert(vk_ctx.static_staging_buffer.offset == vk_ctx.static_staging_buffer.size)
+		vk_unmap_buffer_memory(vk_ctx, &vk_ctx.static_staging_buffer)
 	}
 
 	// vk_create_images
 	{
-		memory_offset: u64
-		for sprite, sd in ctx.sprites {
+		mem_req := make([]vk.MemoryRequirements, len(ctx.sprites))
+		defer delete(mem_req)
+		memory_offset := uint(0)
+		i := 0
+		for sprite, &sd in ctx.sprites {
 			info := vk.ImageCreateInfo{
 				sType = .IMAGE_CREATE_INFO,
 				imageType = .D2,
@@ -1624,7 +1616,7 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
 				extent = vk.Extent3D{u32(sd.size.x), u32(sd.size.y), 1},
 				mipLevels = 1,
 				samples = {._1},
-				usage = {.TRANSFER_DST, .USAGE_SAMPLED},
+				usage = {.TRANSFER_DST, .SAMPLED},
 			}
 
 			// Different frames might have different amounts of cells.
@@ -1633,73 +1625,64 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
 			}
 			sd.vk_image_array_layers = info.arrayLayers
 
-			VK_CHECK(vk.CreateImage(vk_ctx.device, &info, NULL, &sd->vk_image))
+			VK_CHECK(vk.CreateImage(vk_ctx.device, &info, nil, &sd.vk_image))
 
-			mem_req: vk.MemoryRequirements
-			vk.GetImageMemoryRequirements(vk_ctx.device, sd.vk_image, &mem_req)
-			memory_offset = mem.align_forward(memory_offset, u64(mem_req.alignment))
-			memory_offset += u64(mem_req.size)
+			vk.GetImageMemoryRequirements(vk_ctx.device, sd.vk_image, &mem_req[i])
+			memory_offset = mem.align_forward_uint(memory_offset, uint(mem_req[i].alignment))
+			memory_offset += uint(mem_req[i].size)
+			i += 1
 		}
 
 		allocate_info := vk.MemoryAllocateInfo{
 			sType = .MEMORY_ALLOCATE_INFO,
-			allocationSize = memory_offset,
-			memoryTypeIndex = vk_get_memory_type_idx(vk_ctx, &mem_reqs[0], {.DEVICE_LOCAL}),
-		};
+			allocationSize = vk.DeviceSize(memory_offset),
+
+			// NOTE: It's ok to just use &mem_req[0] here because all of these images are just
+			// 2D sRGB images. It would be really pathological for an implementation to not
+			// support the same memory types for all of them. That is to say, it would break
+			// a lot more renderers than just this one.
+			memoryTypeIndex = vk_get_memory_type_idx(vk_ctx, mem_req[0], {.DEVICE_LOCAL}),
+		}
 		VK_CHECK(vk.AllocateMemory(vk_ctx.device, &allocate_info, nil, &vk_ctx.image_memory))
 
-		for &bind_info in bind_infos
-		{
-			bind_info.memory = vk_ctx.image_memory
-		}
-		VK_CHECK(vk.BindImageMemory2(vk_ctx.device, (uint32_t)ctx->num_sprites, bind_infos));
+		memory_offset = 0
+		for sprite, &sd in ctx.sprites {
+			memory_offset = mem.align_forward_uint(memory_offset, uint(mem_req[i].alignment))
+			vk.BindImageMemory(vk_ctx.device, sd.vk_image, vk_ctx.image_memory, vk.DeviceSize(memory_offset))
+			memory_offset += uint(mem_req[i].size)
+			i += 1
 
-		for (size_t sprite_idx = 0; sprite_idx < MAX_SPRITES; sprite_idx += 1) 
-		{
-			SpriteDesc* sd = SpriteGetDesc(ctx, (Sprite){sprite_idx});
-			if (sd) 
-			{
-				bool is_tileset = false;
-				is_tileset = sprite_idx == spr_tiles.idx;
-				if (is_tileset) 
-				{
-					SDL_assert(sd->vk_image_array_layers == 1);
-					VkImageViewCreateInfo info = 
-					{
-						.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-						.image = sd->vk_image,
-						.viewType = VK_IMAGE_VIEW_TYPE_2D,
-						.format = VK_FORMAT_R8G8B8A8_SRGB,
-						.subresourceRange = 
-						{
-							.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-							.baseMipLevel = 0,
-							.levelCount = 1,
-							.baseArrayLayer = 0,
-							.layerCount = 1,
-						},
-					};
-					VK_CHECK(vkCreateImageView(vk_ctx.device, &info, NULL, &sd->vk_image_view));
-				} 
-				else 
-				{
-					VkImageViewCreateInfo info = 
-					{
-						.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-						.image = sd->vk_image,
-						.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
-						.format = VK_FORMAT_R8G8B8A8_SRGB,
-						.subresourceRange = 
-						{
-							.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-							.baseMipLevel = 0,
-							.levelCount = 1,
-							.baseArrayLayer = 0,
-							.layerCount = sd->vk_image_array_layers,
-						},
-					};
-					VK_CHECK(vkCreateImageView(vk_ctx.device, &info, NULL, &sd->vk_image_view));
+			if (sprite == "Tiles") {
+				assert(sd.vk_image_array_layers == 1)
+				info := vk.ImageViewCreateInfo{
+					sType = .IMAGE_VIEW_CREATE_INFO,
+					image = sd.vk_image,
+					viewType = .D2,
+					format = .R8G8B8A8_SRGB,
+					subresourceRange = {
+						aspectMask = {.COLOR},
+						baseMipLevel = 0,
+						levelCount = 1,
+						baseArrayLayer = 0,
+						layerCount = 1,
+					},
 				}
+				VK_CHECK(vk.CreateImageView(vk_ctx.device, &info, nil, &sd.vk_image_view))
+			} else {
+				info := vk.ImageViewCreateInfo{
+					sType = .IMAGE_VIEW_CREATE_INFO,
+					image = sd.vk_image,
+					viewType = .D2_ARRAY,
+					format = .R8G8B8A8_SRGB,
+					subresourceRange = {
+						aspectMask = {.COLOR},
+						baseMipLevel = 0,
+						levelCount = 1,
+						baseArrayLayer = 0,
+						layerCount = sd.vk_image_array_layers,
+					},
+				}
+				VK_CHECK(vk.CreateImageView(vk_ctx.device, &info, nil, &sd.vk_image_view))
 			}
 		}
 	}
@@ -1756,7 +1739,7 @@ load_level :: proc(ctx: ^Context) {
 	}
 
 	for &tile_layer in ctx.level.tile_layers {
-		tile_layer.tiles = make([^]Tile, ctx.level.size.x*ctx.level.size.y, ctx.arena)
+		tile_layer.tiles = make([]Tile, ctx.level.size.x*ctx.level.size.y, ctx.arena)
 	}
 
 	// Names of the layers in LDtk.
@@ -1808,18 +1791,18 @@ load_level :: proc(ctx: ^Context) {
 			entity_instances := layer_instance["entityInstances"].(json.Array)
 			if ident == LAYER_PLAYER {
 				entity_instance := entity_instances[0].(json.Object)
-				world_x := i32(entity_instance["__worldX"].(f64))
-				world_y := i32(entity_instance["__worldY"].(f64))
-				ctx.level.entities[0].start_pos = {world_x, world_y}
+				world_x := entity_instance["__worldX"].(f64)
+				world_y := entity_instance["__worldY"].(f64)
+				ctx.level.entities[0].start_pos = {f32(world_x), f32(world_y)}
 			} else if ident == LAYER_ENEMIES {
 				for entity_instance in entity_instances {
 					entity_instance := entity_instance.(json.Object)
 					ident := entity_instance["__identifier"].(json.
 						String)
-					world_x := i32(entity_instance["__worldX"].(f64))
-					world_y := i32(entity_instance["__worldY"].(f64))
+					world_x := entity_instance["__worldX"].(f64)
+					world_y := entity_instance["__worldY"].(f64)
 					enemy := Entity{
-						start_pos = {world_x, world_y}
+						start_pos = {f32(world_x), f32(world_y)}
 					}
 					if ident == "Boar" {
 						enemy.type = .Boar
@@ -1831,11 +1814,12 @@ load_level :: proc(ctx: ^Context) {
 	}
 }
 
-vk_get_memory_type_idx :: proc(vk_ctx: ^Vk_Context, VkMemoryRequirements* mem_req, properties: vk.MemoryPropertyFlags, loc := #caller_location) -> (memory_type_idx: u32) {
+vk_get_memory_type_idx :: proc(vk_ctx: ^Vk_Context, mem_req: vk.MemoryRequirements, properties: vk.MemoryPropertyFlags, loc := #caller_location) -> (memory_type_idx: u32) {
     found := false
-    for memory_type_idx = 0; memory_type_idx < vk_ctx.physical_device_memory_properties.memoryTypeCount; memory_type_idx += 1 
-    {
-        if (mem_req.memoryTypeBits & (1 << memory_type_idx)) && (vk_ctx.physical_device_memory_properties.memoryTypes[int(memory_type_idx)].propertyFlags & properties){
+    for memory_type_idx = 0; memory_type_idx < vk_ctx.physical_device_memory_properties.memoryTypeCount; memory_type_idx += 1 {
+    	memory_type_supported := mem_req.memoryTypeBits & (1 << memory_type_idx) != 0
+    	memory_property_supported := vk_ctx.physical_device_memory_properties.memoryTypes[int(memory_type_idx)].propertyFlags & properties != {}
+        if memory_type_supported && memory_property_supported {
             found = true
             break
         }
@@ -1850,15 +1834,15 @@ vk_create_shader_stage_from_path :: #force_inline proc(device: vk.Device, stage:
 }
 
 vk_create_shader_stage_from_data :: proc(device: vk.Device, stage: vk.ShaderStageFlags, data: []byte) -> (res: vk.PipelineShaderStageCreateInfo) {
-	res = vk.VkPipelineShaderStageCreateInfo{
+	res = {
 	    sType = .PIPELINE_SHADER_STAGE_CREATE_INFO,
 	    stage = stage,
 	    pName = "main",
 	}
 
 	info := vk.ShaderModuleCreateInfo{
-	    sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-	    codeSize = u32(len(data)),
+	    sType = .SHADER_MODULE_CREATE_INFO,
+	    codeSize = len(data),
 	    pCode = (^u32)(raw_data(data)),
 	}
 	VK_CHECK(vk.CreateShaderModule(device, &info, nil, &res.module))
@@ -1889,17 +1873,17 @@ vk_create_buffer :: proc(vk_ctx: ^Vk_Context, size: vk.DeviceSize, usage: vk.Buf
 	{
 		mem_req: vk.MemoryRequirements
 		vk.GetBufferMemoryRequirements(vk_ctx.device, res.handle, &mem_req)
-		memory_type_idx := vk_get_memory_type_idx(vk, &mem_req, memory_properties)
+		memory_type_idx := vk_get_memory_type_idx(vk_ctx, mem_req, memory_properties)
 		mem_info := vk.MemoryAllocateInfo{
 			sType = .MEMORY_ALLOCATE_INFO,
 			allocationSize = mem_req.size,
 			memoryTypeIndex = memory_type_idx,
 		}
-		VK_CHECK(vk.AllocateMemory(vk_ctx.device, &mem_info, nil, &res.memory))
+		VK_CHECK(vk.AllocateMemory(vk_ctx.device, &mem_info, nil, &res.device_memory))
 	}
 	{
 		memory_offset := vk.DeviceSize(0)
-		VK_CHECK(vk.BindBufferMemory(vk_ctx.device, res.handle, res.memory, memory_offset))
+		VK_CHECK(vk.BindBufferMemory(vk_ctx.device, res.handle, res.device_memory, memory_offset))
 	}
 	return
 }
@@ -1907,11 +1891,11 @@ vk_create_buffer :: proc(vk_ctx: ^Vk_Context, size: vk.DeviceSize, usage: vk.Buf
 vk_destroy_buffer :: proc(vk_ctx: ^Vk_Context, buffer: ^Vk_Buffer) 
 {
 	assert(buffer.mapped_memory == nil)
-	assert(buffer.handle != nil)
-	assert(buffer.memory != nil)
+	assert(buffer.handle != vk.Buffer{})
+	assert(buffer.device_memory != vk.DeviceMemory{})
 
 	vk.DestroyBuffer(vk_ctx.device, buffer.handle, nil)
-	vk.FreeMemory(vk_ctx.device, buffer.memory, nil)
+	vk.FreeMemory(vk_ctx.device, buffer.device_memory, nil)
 
 	buffer^ = {}
 }
@@ -1952,31 +1936,50 @@ vk_map_buffer_memory :: proc(vk_ctx: ^Vk_Context, buffer: ^Vk_Buffer) {
 		assert(buffer.mode == .None)
 		buffer.mode = .Write
 	}
-	VK_CHECK(vk.MapMemory(vk_ctx.device, buffer.memory, buffer.start + buffer.offset, buffer.size - buffer.start, 0, &buffer.mapped_memory))
+	VK_CHECK(vk.MapMemory(vk_ctx.device, buffer.device_memory, buffer.start + buffer.offset, buffer.size - buffer.start, vk.MemoryMapFlags{}, &buffer.mapped_memory))
 }
 
 vk_unmap_buffer_memory :: proc(vk_ctx: ^Vk_Context, buffer: ^Vk_Buffer) {
 	when !ODIN_DISABLE_ASSERT {
 		assert(buffer.mapped_memory != nil)
-		assert(buffer->mode == .Write)
-		buffer->mode = .None
+		assert(buffer.mode == .Write)
+		buffer.mode = .None
 	}
-	vk.UnmapMemory(vk_ctx.device, buffer.memory)
-	buffer.mapped_memory = NULL
+	vk.UnmapMemory(vk_ctx.device, buffer.device_memory)
+	buffer.mapped_memory = nil
 	buffer.offset = 0
 }
 
-vk_copy_buffer :: proc(src_size: vk.DeviceSize, src: rawptr, buffer: ^Vk_Buffer) {
+vk_copy_buffer_ptr :: proc(src_size: vk.DeviceSize, src: rawptr, dst: ^Vk_Buffer) {
 	when !ODIN_DISABLE_ASSERT {
 		assert(src_size > 0)
-		assert(buffer.mapped_memory)
-		assert(buffer.offset + src_size <= buffer.size - buffer.start)
-		assert(buffer.mode == .Write)
+		assert(dst.mapped_memory != nil)
+		assert(dst.offset + src_size <= dst.size - dst.start)
+		assert(dst.mode == .Write)
 	}
 
-	mapped_memory := buffer.mapped_memory
-	mem.copy(rawptr(uintptr(mapped_memory) + uintptr(buffer.start) + uintptr(buffer.offset)), src, int(src_size))
-	buffer.offset += src_size
+	mapped_memory := dst.mapped_memory
+	mem.copy(rawptr(uintptr(mapped_memory) + uintptr(dst.start) + uintptr(dst.offset)), src, int(src_size))
+	dst.offset += src_size
+}
+
+vk_copy_buffer_slice :: #force_inline proc(src: []$T, dst: ^Vk_Buffer) {
+	src_size := vk.DeviceSize(len(src)*size_of(src))
+	src := rawptr(raw_data(src))
+	vk_copy_buffer_ptr(src_size, src, dst)
+}
+
+vk_copy_buffer_bytes_buffer :: #force_inline proc(src: bytes.Buffer, dst: ^Vk_Buffer) {
+	assert(src.off == 0)
+	src_size := vk.DeviceSize(len(src.buf))
+	src := rawptr(raw_data(src.buf[:]))
+	vk_copy_buffer_ptr(src_size, src, dst)
+}
+
+vk_copy_buffer :: proc {
+	vk_copy_buffer_ptr,
+	vk_copy_buffer_slice,
+	vk_copy_buffer_bytes_buffer,
 }
 
 vk_cmd_copy_buffer :: proc(cb: vk.CommandBuffer, src, dst: ^Vk_Buffer, size: vk.DeviceSize) {
