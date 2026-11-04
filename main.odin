@@ -37,6 +37,8 @@ package jo
 
 // When it comes to shaders, would it not be better to have a separate program build all the shaders, so that way the main program doesn't have to know anything about the shader files? The only thing is, it would be nice to have live shader editing. I'm not sure what to do here. I guess it'll become clear later on.
 
+// I just came up with an idea: we could write a metaprogram that generates .odin files with the shader binaries and the sprites already loaded in their final form so they can just be used. This would have the benefit that anyone could go and compile and run the game from source themselves without having access to the original Aseprite files. I think this is a really good idea actually.
+
 import "base:intrinsics"
 import "base:runtime"
 import "core:time"
@@ -300,7 +302,7 @@ Context :: struct {
 	},
 	gamepad: Gamepad,
 	sprites: map[Sprite]Sprite_Desc,
-	arena: mem.Allocator, // TODO: Actually make this somewhere.
+	arena: mem.Allocator,
 	num_sprites: int,
 	fixed_dt: f32,
 	variable_dt: f32,
@@ -1034,8 +1036,6 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
 
     	vk.GetPhysicalDeviceFeatures(vk_ctx.physical_device, &vk_ctx.physical_device_features)
     	{
-    		// TODO: Decide which features to use.
-
 	    	vk_ctx.physical_device_features.robustBufferAccess = false
 			vk_ctx.physical_device_features.fullDrawIndexUint32 = false
 			vk_ctx.physical_device_features.imageCubeArray = false
@@ -1689,12 +1689,30 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
 
 	// vk_create_descriptor_pool
 	{
+		sizes := [?]vk.DescriptorPoolSize{
+			{
+				.UNIFORM_BUFFER,
+				1,
+			},
+			{
+				.COMBINED_IMAGE_SAMPLER,
+				u32(len(ctx.sprites)),
+			},
+		};
 
+		info := vk.DescriptorPoolCreateInfo{
+			sType = .DESCRIPTOR_POOL_CREATE_INFO,
+			maxSets = u32(len(ctx.sprites))+1,
+			poolSizeCount = u32(len(sizes)),
+			pPoolSizes = raw_data(sizes[:]),
+		};
+
+		VK_CHECK(vk.CreateDescriptorPool(vk_ctx.device, &info, nil, &vk_ctx.descriptor_pool))
 	}
 
 	// vk_create_uniform_buffer
 	{
-
+		vk_ctx.uniform_buffer = vk_create_buffer(vk_ctx, size_of(Uniforms), {.UNIFORM_BUFFER, TRANSFER_DST}, {.DEVICE_LOCAL})
 	}
 
 	// vk_alloc_and_write_descriptor_sets
