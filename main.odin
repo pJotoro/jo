@@ -48,7 +48,7 @@ import "core:bytes"
 import "core:io"
 import "core:mem"
 import "core:compress"
-import "core:compress/zlib"
+import "core:compress/deflate"
 import "core:slice"
 import "core:dynlib"
 import "core:encoding/json"
@@ -98,12 +98,12 @@ Vk_Context :: struct {
     surface_capabilities: vk.SurfaceCapabilitiesKHR,
     surface_formats: []vk.SurfaceFormatKHR,
 
-    device: vk.Device,
-    
     queue_family_properties: []vk.QueueFamilyProperties,
     queues: []vk.Queue,
     graphics_queue: vk.Queue,
     present_queue: vk.Queue,
+
+    device: vk.Device,
 
     swapchain: vk.SwapchainKHR,
     swapchain_images: []vk.Image,
@@ -113,22 +113,25 @@ Vk_Context :: struct {
     swapchain_framebuffers: []vk.Framebuffer,
     image_idx: u32,
 
+    descriptor_pool: vk.DescriptorPool,
+    descriptor_set_layout_uniforms: vk.DescriptorSetLayout,
+    descriptor_set_layout_sprites: vk.DescriptorSetLayout,
+    descriptor_set_uniforms: vk.DescriptorSet,
+    pipeline_cache: vk.PipelineCache,
+    pipelines: [PIPELINE_COUNT]vk.Pipeline,
+    pipeline_layout: vk.PipelineLayout,
     render_pass: vk.RenderPass,
+    sampler: vk.Sampler,
 
     command_pool: vk.CommandPool,
 
     frames: []Vk_Frame,
     frame_idx: int,
 
-    pipeline_cache: vk.PipelineCache,
-
-    pipelines: [PIPELINE_COUNT]vk.Pipeline,
-    pipeline_layout: vk.PipelineLayout,
-
-    sampler: vk.Sampler,
-
     static_staging_buffer: Vk_Buffer,
     dynamic_staging_buffer: Vk_Buffer,
+    vertex_buffer: Vk_Buffer,
+    uniform_buffer: Vk_Buffer,
 
     image_memory: vk.DeviceMemory,
 }
@@ -186,7 +189,7 @@ height :: proc "contextless" (ctx: ^Context) -> int {
 }
 
 Sprite_Cell :: struct {
-	dst_buf: bytes.Buffer, // invalid after VulkanCreateStaticStagingBuffer.
+	dst_buf: [dynamic]u8, // invalid after vk_create_static_staging_buffer.
 
 	origin: [2]i32,
 	size: [2]i32,
@@ -288,6 +291,11 @@ Tile :: struct {
 Tile_Layer :: struct {
 	tiles: []Tile,
 }
+
+TILE_LAYER_COLLISION_IDX :: 0
+TILE_LAYER_TILES_IDX :: 1
+TILE_LAYER_PROPS_IDX :: 2
+TILE_LAYER_GRASS_IDX :: 3
 
 Level :: struct {
 	size: [2]i32,
@@ -428,9 +436,7 @@ sprite_load :: proc(ctx: ^Context, $path: string) -> Sprite {
 							layer_idx = u32(chunk.layer_idx),
 							size = {i32(chunk.w), i32(chunk.h)},
 						}
-
 						assert(cell.size.x != 0 && cell.size.y != 0)
-						bytes.buffer_init_allocator(&cell.dst_buf, 0, int(cell.size.x*cell.size.y) * size_of(u32))
 
 						// It's the zero-sized array at the end of ASE_CellChunk.
 						src_buf_size := len(raw_chunk) - size_of(ase.Cell_Chunk)
@@ -438,17 +444,8 @@ sprite_load :: proc(ctx: ^Context, $path: string) -> Sprite {
 						src_buf := slice.from_ptr((^u8)(src_buf_ptr), src_buf_size)
 
 						// Decompress the image data.
-						res := zlib.inflate_from_byte_array(src_buf, &cell.dst_buf, false, int(cell.size.x*cell.size.y) * size_of(u32))
-						if res != nil {
-							switch res2 in res {
-								case compress.General_Error:	assert(res2 == .None)
-								case compress.Deflate_Error:	assert(res2 == .None)
-								case compress.ZLIB_Error:		assert(res2 == .None)
-								case compress.GZIP_Error:		assert(res2 == .None)
-								case compress.ZIP_Error:		assert(res2 == .None)
-								case runtime.Allocator_Error:	assert(res2 == .None)
-							}
-						}
+						res := deflate.decompress_zlib_from_bytes(&cell.dst_buf, src_buf, int(cell.size.x*cell.size.y) * size_of(u32))
+						assert(res == nil)
 
 						append(&sd.frames[frame_idx].cells, cell)
 					}
@@ -1299,12 +1296,57 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
 
     // vk_create_descriptor_set_layouts
     {
+    	bindings := [?]vk.DescriptorSetLayoutBinding{
+    		{
+    			binding = 0,
+    			descriptorType = .UNIFORM_BUFFER,
+    			descriptorCount = 1,
+    			stageFlags = {.VERTEX},
+    		},
+    	}
 
+    	info := vk.DescriptorSetLayoutCreateInfo{
+    		sType = .DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+    		bindingCount = u32(len(bindings)),
+    		pBindings = raw_data(bindings[:]),
+    	}
+
+    	VK_CHECK(vk.CreateDescriptorSetLayout(vk_ctx.device, &info, nil, &vk_ctx.descriptor_set_layout_uniforms))
+    	
+    }
+    {
+    	bindings := [?]vk.DescriptorSetLayoutBinding{
+    		{
+    			binding = 0,
+    			descriptorType = .COMBINED_IMAGE_SAMPLER,
+    			descriptorCount = 1,
+    			stageFlags = {.FRAGMENT},
+    		}
+    	}
+
+    	info := vk.DescriptorSetLayoutCreateInfo{
+    		sType = .DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+    		bindingCount = u32(len(bindings)),
+    		pBindings = raw_data(bindings[:]),
+    	}
+
+    	VK_CHECK(vk.CreateDescriptorSetLayout(vk_ctx.device, &info, nil, &vk_ctx.descriptor_set_layout_sprites))
     }
 
     // vk_create_pipeline_layout
     {
+    	layouts := [?]vk.DescriptorSetLayout{
+    		vk_ctx.descriptor_set_layout_uniforms, 
+    		vk_ctx.descriptor_set_layout_sprites,
+    	}
 
+    	pipeline_layout_info := vk.PipelineLayoutCreateInfo{
+    		sType = .PIPELINE_LAYOUT_CREATE_INFO,
+    		setLayoutCount = u32(len(layouts)),
+    		pSetLayouts = raw_data(layouts[:]),
+    	};
+
+    	VK_CHECK(vk.CreatePipelineLayout(vk_ctx.device, &pipeline_layout_info, nil, &vk_ctx.pipeline_layout))
     }
 
     // vk_create_render_pass
@@ -1578,8 +1620,8 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
 		for sprite, sd in ctx.sprites {
 			for frame in sd.frames {
 				for &cell in frame.cells {
-					vk_copy_buffer(cell.dst_buf, &vk_ctx.static_staging_buffer)
-					bytes.buffer_destroy(&cell.dst_buf)
+					vk_copy_buffer(cell.dst_buf[:], &vk_ctx.static_staging_buffer)
+					delete(cell.dst_buf)
 				}
 			}
 		}
@@ -1712,22 +1754,91 @@ vk_init :: proc(ctx: ^Context, vk_ctx: ^Vk_Context) {
 
 	// vk_create_uniform_buffer
 	{
-		vk_ctx.uniform_buffer = vk_create_buffer(vk_ctx, size_of(Uniforms), {.UNIFORM_BUFFER, TRANSFER_DST}, {.DEVICE_LOCAL})
+		vk_ctx.uniform_buffer = vk_create_buffer(vk_ctx, size_of(Uniforms), {.UNIFORM_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
 	}
 
 	// vk_alloc_and_write_descriptor_sets
 	{
+		descriptor_set_count := len(ctx.sprites) + 1
 
+		descriptor_set_layouts := make([]vk.DescriptorSetLayout, descriptor_set_count)
+		defer delete(descriptor_set_layouts)
+		descriptor_set_layouts[0] = vk_ctx.descriptor_set_layout_uniforms
+		for i in 1..<descriptor_set_count {
+			descriptor_set_layouts[i] = vk_ctx.descriptor_set_layout_sprites
+		}
+
+		info := vk.DescriptorSetAllocateInfo{
+			sType = .DESCRIPTOR_SET_ALLOCATE_INFO,
+			descriptorPool = vk_ctx.descriptor_pool,
+			descriptorSetCount = u32(descriptor_set_count),
+			pSetLayouts = raw_data(descriptor_set_layouts),
+		};
+
+		descriptor_sets := make([]vk.DescriptorSet, descriptor_set_count)
+		defer delete(descriptor_sets)
+		vk.AllocateDescriptorSets(vk_ctx.device, &info, raw_data(descriptor_sets))
+
+		image_infos := make([]vk.DescriptorImageInfo, descriptor_set_count - 1)
+		defer delete(image_infos)
+
+		writes := make([]vk.WriteDescriptorSet, descriptor_set_count) 
+		defer delete(writes)
+
+		vk_ctx.descriptor_set_uniforms = descriptor_sets[0]
+		writes[0] = vk.WriteDescriptorSet{
+		    sType = .WRITE_DESCRIPTOR_SET,
+		    dstSet = vk_ctx.descriptor_set_uniforms,
+		    dstBinding = 0,
+		    descriptorCount = 1,
+		    descriptorType = .UNIFORM_BUFFER,
+		    pBufferInfo = &{
+		    	buffer = vk_ctx.uniform_buffer.handle,
+		    	offset = 0,
+		    	range = vk_ctx.uniform_buffer.size,
+		    },
+		}
+
+		i := 1
+		for sprite, &sd in ctx.sprites {
+			sd.vk_descriptor_set = descriptor_sets[i]
+
+			image_infos[i-1] = vk.DescriptorImageInfo{
+				sampler = vk_ctx.sampler,
+				imageView = sd.vk_image_view,
+				imageLayout = .SHADER_READ_ONLY_OPTIMAL,
+			}
+
+			writes[i] = vk.WriteDescriptorSet{
+			    sType = .WRITE_DESCRIPTOR_SET,
+			    dstSet = sd.vk_descriptor_set,
+			    dstBinding = 0,
+			    descriptorCount = 1,
+			    descriptorType = .COMBINED_IMAGE_SAMPLER,
+			    pImageInfo = &image_infos[i-1],
+			}
+
+			i += 1
+		}
+		assert(i == descriptor_set_count)
+
+		vk.UpdateDescriptorSets(vk_ctx.device, u32(descriptor_set_count), raw_data(writes), 0, nil)
 	}
 
 	// vk_create_dynamic_staging_buffer
 	{
-
+		size := vk.DeviceSize(len(ctx.level.entities)*size_of(Instance)*2)
+		vk_ctx.dynamic_staging_buffer = vk_create_buffer(vk_ctx, size, {.TRANSFER_SRC}, {.HOST_VISIBLE, .HOST_COHERENT})
+		vk_map_buffer_memory(vk_ctx, &vk_ctx.dynamic_staging_buffer)
 	}
 
 	// vk_create_vertex_buffer
 	{
-
+		size := len(ctx.level.entities)*size_of(Instance)*2
+		for tile_layer in ctx.level.tile_layers {
+			size += len(tile_layer.tiles)*size_of(Tile)
+		}
+		vk_ctx.vertex_buffer = vk_create_buffer(vk_ctx, vk.DeviceSize(size), {.VERTEX_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
 	}
 
 
@@ -1987,17 +2098,16 @@ vk_copy_buffer_slice :: #force_inline proc(src: []$T, dst: ^Vk_Buffer) {
 	vk_copy_buffer_ptr(src_size, src, dst)
 }
 
-vk_copy_buffer_bytes_buffer :: #force_inline proc(src: bytes.Buffer, dst: ^Vk_Buffer) {
-	assert(src.off == 0)
-	src_size := vk.DeviceSize(len(src.buf))
-	src := rawptr(raw_data(src.buf[:]))
-	vk_copy_buffer_ptr(src_size, src, dst)
-}
+// vk_copy_buffer_bytes_buffer :: #force_inline proc(src: bytes.Buffer, dst: ^Vk_Buffer) {
+// 	assert(src.off == 0)
+// 	src_size := vk.DeviceSize(len(src.buf))
+// 	src := rawptr(raw_data(src.buf[:]))
+// 	vk_copy_buffer_ptr(src_size, src, dst)
+// }
 
 vk_copy_buffer :: proc {
 	vk_copy_buffer_ptr,
 	vk_copy_buffer_slice,
-	vk_copy_buffer_bytes_buffer,
 }
 
 vk_cmd_copy_buffer :: proc(cb: vk.CommandBuffer, src, dst: ^Vk_Buffer, size: vk.DeviceSize) {

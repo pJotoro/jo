@@ -1,0 +1,29 @@
+{
+	"folders":
+	[
+		{
+			"path": ".",
+		},
+		{
+			"path": "C:\\Projects\\Legacy-Fantasy\\code"
+		},
+	],
+	"build_systems":
+	[
+		{
+			"name": "metaprogram",
+			"cmd": "odin run ./metaprogram",
+			"file_regex":  "^(.+)\\(([0-9]+):([0-9]+)\\) (.+)$",
+		},
+		{
+			"name": "debug",
+			"cmd": "odin build ./ -out:build/debug/jo.exe -subsystem:windows -target-features:avx2 -debug -define:VK_DEBUG=true",
+			"file_regex":  "^(.+)\\(([0-9]+):([0-9]+)\\) (.+)$",
+		},
+		{
+			"name": "release",
+			"cmd": "odin build ./ -out:build/release/jo.exe -subsystem:windows -target-features:avx2 -o:aggressive -disable-assert -no-bounds-check",
+			"file_regex":  "^(.+)\\(([0-9]+):([0-9]+)\\) (.+)$",
+		},
+	],
+}
